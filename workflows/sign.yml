@@ -1,0 +1,35 @@
+name: 鸣潮每日签到
+
+# 定时触发：GitHub Actions 的 cron 使用 UTC 时间。
+# 北京时间 = UTC+8。下面 "0 1 * * *" = UTC 01:00 = 北京时间 09:00。
+# GitHub 定时任务可能在整点后延迟数分钟到半小时执行，属正常现象。
+on:
+  schedule:
+    - cron: '0 1 * * *'
+  # 允许在 Actions 页面手动点「Run workflow」测试
+  workflow_dispatch:
+
+# 若上一次还没跑完，取消重复的定时任务，避免并发签到
+concurrency:
+  group: kuro-sign
+  cancel-in-progress: true
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 设置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 执行签到
+        env:
+          # 从仓库 Settings > Secrets and variables > Actions 里读取
+          KURO_TOKEN: ${{ secrets.KURO_TOKEN }}
+          KURO_SOURCE: ${{ secrets.KURO_SOURCE }}
+        run: python sign.py
