@@ -6,8 +6,13 @@
 仅使用 Python 标准库，无需安装第三方依赖。
 
 配置读取优先级：
-  1. 环境变量 KURO_TOKEN / KURO_SOURCE（GitHub Actions 从 Secrets 注入）
+  1. 环境变量 KURO_TOKEN / KURO_SOURCE / PUSHPLUS_TOKEN（GitHub Actions 从 Secrets 注入）
   2. 同目录 config.json（本地调试用）
+
+微信通知：
+  检测到 token 失效或其他失败时，通过 PushPlus 推送微信（channel=wechat）。
+  未配置 PUSHPLUS_TOKEN 时静默跳过，不影响签到主流程。
+  成功时不推送，避免每天打扰。
 
 用法：
     # 云端：由 workflow 注入 KURO_TOKEN，直接 python sign.py
@@ -29,6 +34,7 @@ LOG_PATH = os.path.join(BASE_DIR, "sign.log")
 
 API_ROLE_LIST = "https://api.kurobbs.com/gamer/role/list"
 API_SIGN = "https://api.kurobbs.com/encourage/signIn/v2"
+PUSHPLUS_API = "https://www.pushplus.plus/send"
 GAME_ID = 3  # 鸣潮
 
 HEADERS = {
@@ -49,6 +55,55 @@ def log(msg):
             f.write(line + "\n")
     except Exception:
         pass
+
+
+def notify(title, content, template="html"):
+    """通过 PushPlus 推送微信通知。未配置 PUSHPLUS_TOKEN 时静默跳过。
+
+    推送失败不会影响签到流程，仅写日志。
+    """
+    push_token = str(os.environ.get("PUSHPLUS_TOKEN") or "").strip()
+    if not push_token:
+        log("未配置 PUSHPLUS_TOKEN，跳过微信推送。")
+        return False
+    payload = {
+        "token": push_token,
+        "title": title,
+        "content": content,
+        "template": template,
+        "channel": "wechat",
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        PUSHPLUS_API,
+        data=body,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            result = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if result.get("code") == 200:
+            log("微信推送已提交。")
+            return True
+        log("微信推送失败: code={} msg={}".format(result.get("code"), result.get("msg")))
+    except Exception as e:
+        log("微信推送异常: {}".format(e))
+    return False
+
+
+def notify_token_invalid(code, msg, source):
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    content = (
+        "鸣潮每日签到未能完成，库街区返回 <b>Token 已失效</b>。<br>"
+        "时间：{}<br>"
+        "来源：{}<br>"
+        "接口返回：code={} msg={}<br><br>"
+        "<b>处理办法</b>：重新获取 ey 开头的 token，"
+        "更新 GitHub 仓库 Secrets 中的 KURO_TOKEN"
+        "（KURO_SOURCE 保持 {}），再到 Actions 页手动 Run 一次验证。"
+    ).format(now, source, code, msg, source)
+    notify("鸣潮签到：Token 已失效，请更换", content)
 
 
 def post(url, data, token, source, timeout=20):
@@ -73,7 +128,7 @@ def post(url, data, token, source, timeout=20):
 
 def classify(code, msg):
     m = str(msg or "")
-    if code in (10001, 10002, 10003) or "token" in m.lower() or "登录" in m or "过期" in m:
+    if code in (10001, 10002, 10003, 220) or "token" in m.lower() or "登录" in m or "过期" in m:
         return "TOKEN_INVALID"
     if "已签" in m or "重复" in m:
         return "ALREADY_SIGNED"
@@ -106,7 +161,9 @@ def load_config():
 def main():
     token, source = load_config()
     if not token or "ey开头" in token or token.startswith("请粘贴"):
-        log("尚未填写有效 Token，跳过签到。云端请在仓库 Secrets 设置 KURO_TOKEN（ey 开头）；本地请写入 config.json。")
+        msg = "尚未填写有效 Token，跳过签到。云端请在仓库 Secrets 设置 KURO_TOKEN（ey 开头）；本地请写入 config.json。"
+        log(msg)
+        notify("鸣潮签到未执行：缺少 Token", msg)
         return 2
 
     results = []
@@ -115,16 +172,25 @@ def main():
     try:
         res = post(API_ROLE_LIST, {"gameId": GAME_ID}, token, source)
     except Exception as e:
-        log("获取角色列表失败: " + str(e))
+        detail = "获取角色列表失败: " + str(e)
+        log(detail)
+        notify("鸣潮签到失败：接口异常", detail)
         return 1
     if res.get("code") != 200:
         kind = classify(res.get("code"), res.get("msg"))
-        log("获取角色列表失败: code={} msg={} -> {}".format(res.get("code"), res.get("msg"), kind))
-        return 3 if kind == "TOKEN_INVALID" else 1
+        detail = "获取角色列表失败: code={} msg={} -> {}".format(res.get("code"), res.get("msg"), kind)
+        log(detail)
+        if kind == "TOKEN_INVALID":
+            notify_token_invalid(res.get("code"), res.get("msg"), source)
+            return 3
+        notify("鸣潮签到失败", detail)
+        return 1
 
     roles = [r for r in (res.get("data") or []) if int(r.get("gameId", 0)) == GAME_ID]
     if not roles:
-        log("该账号下没有鸣潮角色，请确认已在库街区 APP 绑定游戏角色。")
+        msg = "该账号下没有鸣潮角色，请确认已在库街区 APP 绑定游戏角色。"
+        log(msg)
+        notify("鸣潮签到失败：无游戏角色", msg)
         return 4
 
     month = datetime.now().strftime("%m")
@@ -152,6 +218,7 @@ def main():
                 results.append("already")
             elif kind == "TOKEN_INVALID":
                 log("[{}] Token 已失效，请重新抓包更新 (code={} msg={})".format(server_name, code, msg))
+                notify_token_invalid(code, msg, source)
                 results.append("token_invalid")
             else:
                 log("[{}] 签到未成功: code={} msg={}".format(server_name, code, msg))
@@ -167,6 +234,7 @@ def main():
         log("结论: 签到流程结束（成功或今日已完成）。")
         return 0
     log("结论: 签到失败，请查看上方日志。")
+    notify("鸣潮签到失败", "所有角色签到均未成功，请查看 Actions 日志。")
     return 1
 
 
