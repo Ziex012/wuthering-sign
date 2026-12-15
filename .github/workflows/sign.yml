@@ -32,4 +32,6 @@ jobs:
           # 从仓库 Settings > Secrets and variables > Actions 里读取
           KURO_TOKEN: ${{ secrets.KURO_TOKEN }}
           KURO_SOURCE: ${{ secrets.KURO_SOURCE }}
+          # Token 失效/失败时推送微信提醒；未配置则自动跳过
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
         run: python sign.py
